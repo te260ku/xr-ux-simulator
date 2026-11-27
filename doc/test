@@ -1,0 +1,407 @@
+UnityでWindows向けにビルドしたアプリの起動時間を短縮するには、単に起動時間の合計を計測するだけではなく、起動処理のどの段階で、どれだけの時間を消費しているのかを把握することが重要です。
+
+Unity 6.3を前提として、以下の3つの計測方法を推奨します。
+
+計測方法	計測目的	Development Build	コード変更
+起動時間計測ログ	起動時間の全体および各段階の把握	不要	必要
+Unity Profiler	Unity内部の処理時間の分析	必要	不要
+Windows Performance Recorder	OSレベルでのCPU・ディスク・DLL読み込みの分析	不要	不要
+
+まずは起動時間計測ログとUnity Profilerを使用し、原因を十分に特定できなければWindows Performance Recorderを使用するのが効率的です。
+
+1. 計測対象の定義
+
+起動処理を以下のように分解します。
+
+Windowsプロセス生成
+  │
+  ├─ Unityエンジンの初期化
+  ├─ DLL・アセンブリの読み込み
+  ├─ グラフィックス関連の初期化
+  │
+  ▼ SubsystemRegistration
+  │
+  ├─ Unity内部システムの初期化
+  │
+  ▼ BeforeSplashScreen
+  │
+  ├─ 初期シーンの読み込み
+  │
+  ▼ BeforeSceneLoad
+  │
+  ├─ Awake / OnEnable
+  ├─ VContainerのコンテナ構築
+  │
+  ▼ AfterSceneLoad
+  │
+  ├─ アプリケーションの初期化
+  ├─ 外部リソースの読み込み
+  ├─ 外部サービスとの通信確立
+  ├─ UIの表示
+  │
+  ▼ ApplicationReady
+
+これは計測区間を説明するための概略図です。実際には処理の順序が異なる場合や、複数の処理が並行して実行される場合があります。
+
+特に、起動完了を次の3種類に分けて計測することを推奨します。
+
+指標	計測終了地点	評価目的
+Engine Startup Time	SubsystemRegistration	Unityエンジンの起動性能
+Time to First Frame	初回フレームの描画処理終了	表示開始までの時間
+Time to Ready	アプリケーション利用可能時点	実用上の起動性能
+
+最終的な改善指標としては、Time to Ready（TT Ready）を採用するのが適切です。
+
+2. 起動時間計測ログの実装
+
+2.1. 計測方法
+
+一般的なStopwatchをC#スクリプト内で開始する方法には問題があります。
+
+C#スクリプトが実行される時点では、既にUnityエンジンの初期化やアセンブリの読み込みが進んでいるため、それ以前の時間を計測できません。
+
+そこで、Windowsのプロセス生成時刻をProcess.StartTimeで取得し、そこを計測の起点とします。
+
+2.2. StartupTimer.cs
+
+using System;
+using System.Diagnostics;
+using UnityEngine;
+using Debug = UnityEngine.Debug;
+public static class StartupTimer
+{
+    private static readonly DateTime ProcessStartTime =
+        GetProcessStartTime();
+    private static DateTime GetProcessStartTime()
+    {
+        using var process = Process.GetCurrentProcess();
+        return process.StartTime.ToUniversalTime();
+    }
+    public static void Mark(string phase)
+    {
+        var elapsed = DateTime.UtcNow - ProcessStartTime;
+        Debug.Log(
+            $"[Startup] {elapsed.TotalMilliseconds:F1} ms | {phase}");
+    }
+}
+
+任意の箇所から以下のように呼び出すことで、プロセス生成からの累積経過時間を取得できます。
+
+StartupTimer.Mark("ApplicationReady");
+
+厳密にはシステム時刻の変更による影響を受けますが、通常の短時間の起動性能調査には十分な方法です。
+
+2.3. Unityの起動段階の計測
+
+RuntimeInitializeOnLoadMethodを使用することで、GameObjectへのコンポーネントのアタッチを必要とせず、Unityの各起動段階を計測できます。
+
+StartupMeasurement.cs
+
+using UnityEngine;
+public static class StartupMeasurement
+{
+    [RuntimeInitializeOnLoadMethod(
+        RuntimeInitializeLoadType.SubsystemRegistration)]
+    private static void OnSubsystemRegistration()
+    {
+        StartupTimer.Mark("SubsystemRegistration");
+    }
+    [RuntimeInitializeOnLoadMethod(
+        RuntimeInitializeLoadType.AfterAssembliesLoaded)]
+    private static void OnAfterAssembliesLoaded()
+    {
+        StartupTimer.Mark("AfterAssembliesLoaded");
+    }
+    [RuntimeInitializeOnLoadMethod(
+        RuntimeInitializeLoadType.BeforeSplashScreen)]
+    private static void OnBeforeSplashScreen()
+    {
+        StartupTimer.Mark("BeforeSplashScreen");
+    }
+    [RuntimeInitializeOnLoadMethod(
+        RuntimeInitializeLoadType.BeforeSceneLoad)]
+    private static void OnBeforeSceneLoad()
+    {
+        StartupTimer.Mark("BeforeSceneLoad");
+    }
+    [RuntimeInitializeOnLoadMethod(
+        RuntimeInitializeLoadType.AfterSceneLoad)]
+    private static void OnAfterSceneLoad()
+    {
+        StartupTimer.Mark("AfterSceneLoad");
+    }
+}
+
+Unity 6.3の公式仕様に基づく各計測地点の意味は以下のとおりです。
+
+計測地点	意味
+SubsystemRegistration	低レベルシステムの初期化後
+AfterAssembliesLoaded	アセンブリ読み込み後のコールバック
+BeforeSplashScreen	スプラッシュスクリーン表示前
+BeforeSceneLoad	初期シーンのオブジェクト読み込み後、Awake実行前
+AfterSceneLoad	Awake・OnEnable実行後
+
+注意点として、SubsystemRegistrationに到達する前にも多くの初期化処理が実行されています。これらの内部処理時間については、後述するProfiler等で調査します。
+
+2.4. 初回フレームの計測
+
+以下のコンポーネントを初期シーンの任意のGameObjectにアタッチします。
+
+using System.Collections;
+using UnityEngine;
+public sealed class FirstFrameMeasurement : MonoBehaviour
+{
+    private IEnumerator Start()
+    {
+        yield return new WaitForEndOfFrame();
+        StartupTimer.Mark("FirstFrame");
+    }
+}
+
+これは初回フレームの描画処理終了時点を計測するものです。
+
+ただし、物理ディスプレイに実際に映像が表示された瞬間を計測するものではありません。また、複数ディスプレイすべてに必要なUIが表示されたことを保証するものでもありません。
+
+2.5. アプリケーション固有の初期化処理の計測
+
+現在のアプリケーション構成を踏まえると、以下の計測地点を追加することを推奨します。
+
+計測地点	計測対象
+LifetimeScope.Configure.Begin	DI登録処理開始
+LifetimeScope.Configure.End	DI登録処理終了
+AppConfig.Loaded	appconfig.json読み込み完了
+AppInitializer.Start	アプリケーション初期化開始
+ImageRepository.Loaded	画像リソース読み込み完了
+SoundRepository.Loaded	音声リソース初期化完了
+Displays.Activated	外部ディスプレイ有効化完了
+Grpc.Connected	必要なgRPC接続確立
+ApplicationReady	アプリケーション利用可能
+
+例えば、VContainerのLifetimeScopeには以下のように追加します。
+
+protected override void Configure(IContainerBuilder builder)
+{
+    StartupTimer.Mark("LifetimeScope.Configure.Begin");
+    // 既存のDI登録処理
+    StartupTimer.Mark("LifetimeScope.Configure.End");
+}
+
+Configure()の終了はDIコンテナ全体の構築完了を意味しないため、区別して記録します。
+
+また、gRPC接続や画像読み込みが非同期処理である場合には、処理を開始した時点ではなく、実際に完了した時点でログを出力してください。
+
+ApplicationReadyは、アプリケーションとして必要な初期化がすべて完了した時点で記録します。
+
+2.6. 計測結果の出力例
+
+以下は架空の計測結果です。
+
+[Startup]  3210.2 ms | SubsystemRegistration
+[Startup]  3215.4 ms | AfterAssembliesLoaded
+[Startup]  3500.1 ms | BeforeSplashScreen
+[Startup]  4120.3 ms | BeforeSceneLoad
+[Startup]  4125.1 ms | LifetimeScope.Configure.Begin
+[Startup]  4250.8 ms | AppConfig.Loaded
+[Startup]  4310.7 ms | LifetimeScope.Configure.End
+[Startup]  4580.5 ms | AfterSceneLoad
+[Startup]  4600.4 ms | AppInitializer.Start
+[Startup]  4850.5 ms | Displays.Activated
+[Startup]  5100.4 ms | FirstFrame
+[Startup]  6250.2 ms | ImageRepository.Loaded
+[Startup]  6400.8 ms | SoundRepository.Loaded
+[Startup]  7820.1 ms | Grpc.Connected
+[Startup]  7830.2 ms | ApplicationReady
+
+このログを集計すると、次のようになります。
+
+計測区間	所要時間	起動時間に占める割合
+SubsystemRegistrationまで	3,210 ms	41.0%
+初期シーン読み込み・初期化まで	1,370 ms	17.5%
+AfterSceneLoadからApplicationReadyまで	3,250 ms	41.5%
+起動時間合計	7,830 ms	100%
+
+この例では、Unityエンジンの起動処理と、アプリケーション固有の初期化処理の両方が改善対象になることが分かります。
+
+3. Unity Profilerによる起動処理の分析
+
+起動時間計測ログでは、どの段階で時間がかかっているかは分かりますが、内部でどのような処理が実行されているかまでは分かりません。
+
+そこでUnity Profilerを使用します。
+
+通常の方法でアプリケーションの起動後にProfilerを接続すると、起動時のデータを取得できません。コマンドライン引数を使用して、起動時からプロファイリングを実施します。
+
+3.1. ビルド設定
+
+UnityのBuild Profilesを以下のように設定します。
+
+設定項目	設定値
+Development Build	ON
+Autoconnect Profiler	OFF
+Deep Profiling Support	OFF
+Script Debugging	OFF
+
+Deep Profilingは計測自体のオーバーヘッドが大きいため、最初の調査では使用しません。
+
+3.2. 起動用BATファイルの作成
+
+既存のstartdebug.batとは別に、起動性能調査用のBATファイルを作成します。
+
+startprofiling.bat
+
+@echo off
+cd /d "%~dp0"
+if not exist "Profiling" mkdir "Profiling"
+start "" /wait "MyApplication.exe" ^
+    -profiler-enable ^
+    -profiler-log-file "%~dp0Profiling\Startup.raw" ^
+    -profiler-capture-frame-count 600 ^
+    -profiler-maxusedmemory 268435456 ^
+    -logFile "%~dp0Profiling\Player.log"
+
+各引数の意味は以下のとおりです。
+
+引数	意味
+-profiler-enable	起動時からプロファイリングを有効化
+-profiler-log-file	プロファイリング結果の出力先
+-profiler-capture-frame-count	記録するフレーム数
+-profiler-maxusedmemory	Profilerが使用するバッファの上限
+-logFile	Player.logの出力先
+
+これらはUnity 6.3でサポートされているコマンドライン引数です。
+
+600フレームは暫定値です。アプリケーションの初期化完了まで記録できなければ増やしてください。
+
+3.3. 計測手順
+
+1. Development Buildを計測対象PCに配置する。
+2. startprofiling.batを実行する。
+3. アプリケーションの初期化が完了するまで動作させる。
+4. アプリケーションを正常終了する。
+5. Startup.rawを開発PCにコピーする。
+6. Unity EditorでWindow > Analysis > Profilerを開く。
+7. Profiler上部のLoadボタンからStartup.rawを読み込む。
+8. CPU UsageモジュールのTimelineまたはHierarchyで分析する。
+
+この方法であれば、本番PCにUnity Editorをインストールする必要も、開発PCと本番PCをネットワーク接続する必要もありません。 
+
+3.4. 確認すべき処理
+
+処理	主な確認内容
+UnityInitApplicationGraphics	グラフィックスデバイス、内部システム初期化
+UnityLoadApplication	初期シーンの読み込み・初期化
+Awake / OnEnable	各コンポーネントの初期化
+アセット読み込み	テクスチャ、音声、その他リソース
+Shader関連処理	シェーダーの読み込み・コンパイル
+UI関連処理	Canvasの初期構築
+GC関連処理	起動時のメモリアロケーション・GC
+Wait系処理	他スレッドや外部処理の完了待ち
+
+Unity公式ドキュメントでも、起動トレースを分析する際には、特にUnityInitApplicationGraphicsとUnityLoadApplicationに着目することが推奨されています。
+
+ただし、プラットフォームやUnityバージョンによって、記録されるマーカー名や取得できる範囲は異なります。プロセス生成直後からすべての処理を取得できるとは限りません。
+
+4. Windows Performance Recorderによる分析
+
+以前挙げられていたBegin MonoManager ReloadAssemblyのような、Unityエンジン内部の起動処理に時間がかかっている場合には、Windows Performance Recorder（WPR）の使用も推奨します。
+
+WPRはWindowsのETW（Event Tracing for Windows）を利用した性能計測ツールです。Unity Profilerとは異なり、OSレベルでアプリケーションの実行状況を取得できます。
+
+4.1. Unity Profilerとの違い
+
+計測対象	Unity Profiler	WPR
+Unity内部の処理	◎	△
+C#スクリプトの処理	◎	△
+プロセス生成直後の処理	△	◎
+DLL読み込み	△	◎
+ファイルアクセス	△	◎
+ディスクI/O	△	◎
+スレッドの実行・待機	○	◎
+他プロセスからの影響	×	◎
+通常ビルドでの分析	制限あり	◎
+
+4.2. 計測手順
+
+Windows Performance Toolkitに含まれる以下のツールを使用します。
+
+* Windows Performance Recorder（WPR）
+* Windows Performance Analyzer（WPA）
+
+入手先：Windows Performance Toolkit公式ドキュメント⁠￼
+
+WPRでCPU Usage、Disk I/O Activity、File I/O Activityを計測対象として設定し、記録を開始してからUnityアプリケーションを起動します。起動完了後に記録を停止し、生成されたETLファイルをWPAで分析します。
+
+4.3. WPAで確認すべき項目
+
+分析項目	明らかにしたいこと
+CPU Usage (Sampled)	どの処理がCPU時間を消費しているか
+CPU Usage (Precise)	スレッドが実行中なのか、待機中なのか
+Disk Usage	ディスクアクセスがボトルネックになっていないか
+File I/O	どのファイルの読み込みに時間がかかっているか
+Image Loads	DLLの読み込み状況
+Processes	ウイルス対策ソフト等の他プロセスの影響
+
+例えば、アセンブリ読み込みに時間がかかっている場合、WPRを使用することで、ストレージアクセス、CPUによる処理、他プロセスの介入、スレッド待機など、原因の切り分けが可能になります。
+
+ただし、関数単位の詳細な分析にはシンボル情報が必要になる場合があります。
+
+5. 起動性能テストの実施条件
+
+起動時間はOSのファイルキャッシュなどの影響を受けるため、1回の計測結果だけで評価してはいけません。
+
+5.1. テストケース
+
+ID	テストケース	実施回数の目安
+ST-01	PC再起動後の初回起動	5回
+ST-02	アプリ終了後の再起動	10回
+ST-03	Unity Profiler有効状態での起動	3回
+ST-04	WPR有効状態での起動	3回
+
+PC再起動後の初回起動は、ファイルキャッシュの影響が比較的小さい条件として扱います。ただし、厳密なコールドキャッシュ状態を保証するものではありません。
+
+5.2. 固定する条件
+
+項目	条件
+実行PC	同一PC
+ビルド設定	Scripting Backend、Development Build等を記録
+ディスプレイ構成	接続台数・解像度を固定
+外部サービス	接続先の起動状態を統一
+外部リソース	Dataフォルダの内容を固定
+アプリケーション設定	appconfig.jsonを固定
+バックグラウンド処理	可能な限り統一
+起動方法	同一のBATファイル・起動引数
+
+特に、Production PCとMR PCでは有効な機能や実行環境が異なるため、別々に評価してください。
+
+5.3. 評価指標
+
+計測結果については、以下の統計値を算出します。
+
+指標	用途
+中央値	代表的な起動時間
+平均値	全体的な傾向
+最小値	良好な条件での起動性能
+最大値	遅延が発生した場合の起動性能
+標準偏差	起動時間の安定性
+各処理区間の所要時間	改善対象の特定
+
+改善前後の比較には、通常ビルドにおける起動時間の中央値を主指標とすることを推奨します。
+
+6. 推奨する調査の進め方
+
+STEP	実施内容	得られる情報
+1	StartupTimerを実装する	起動時間の全体像
+2	通常ビルドで繰り返し計測する	改善前のベースライン
+3	Unity Profilerで起動時のデータを取得する	Unity内部のボトルネック
+4	必要に応じてWPRで調査する	OSレベルのボトルネック
+5	所要時間の大きい処理から改善する	起動時間の短縮
+6	STEP 2と同一条件で再計測する	改善効果の定量評価
+
+最も重要なのは、起動時間の評価と、起動時間の原因分析を分離することです。
+
+* 起動時間の評価：通常ビルド＋StartupTimer
+* Unity内部の原因分析：Development Build＋Unity Profiler
+* OSレベルの原因分析：通常ビルド＋WPR
+
+Profilerによる計測にはオーバーヘッドがあるため、Profilerで取得した起動時間をそのままアプリケーションの起動性能として評価することは避けてください。
+
+まずはSTEP 1～3を実施すれば、起動時間短縮に向けた具体的な改善対象を絞り込めると考えます。なお、上記の計測コードとBATは実機での動作検証までは行っていません。
